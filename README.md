@@ -4,7 +4,7 @@ Xcratch から Google スプレッドシートのセルに値を直接保存・�
 
 ## ファイル構成
 
-- `sheets-extension.mjs` — Xcratch 用の拡張機能モジュール（単一ファイル・外部依存なし）
+- `https://ichirosengoku.github.io/xcx-google-sheets/sheets-extension.mjs` — Xcratch 用の拡張機能モジュール（単一ファイル・外部依存なし）
 - `gas/Code.gs` — Google Apps Script（GAS）Web アプリ本体
 - `gas/appsscript.json` — GAS マニフェスト（`clasp` 利用時や設定確認用）
 
