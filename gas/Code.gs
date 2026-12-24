@@ -2,7 +2,6 @@
  * xcx-google-sheets 用 Google Apps Script (Web アプリ)
  *
  * スクリプトプロパティ（任意・プロジェクトの設定 > スクリプト プロパティ）:
- * - API_TOKEN: 書き込み時に必須とするトークン（公開 .sb3 では設定を強く推奨）
  * - ALLOWED_SHEETS: 書き込みを許可するシート名をカンマ区切りで指定（例: シート1,ログ）
  * - SPREADSHEET_ID: 対象スプレッドシートID（未指定時はこのスクリプトが紐付いたスプレッドシート）
  */
@@ -40,14 +39,6 @@ function doPost(e) {
   }
 
   const props = PropertiesService.getScriptProperties();
-
-  const expectedToken = (props.getProperty('API_TOKEN') || '').trim();
-  if (expectedToken) {
-    const receivedToken = String(payload.token || '').trim();
-    if (!constantTimeEqual_(receivedToken, expectedToken)) {
-      return jsonResponse_({ ok: false, error: 'トークンが一致しません' });
-    }
-  }
 
   const sheetName = String(payload.sheet || '').trim();
   if (!sheetName) {
@@ -289,19 +280,6 @@ function getTargetSpreadsheet_(props) {
     return SpreadsheetApp.openById(spreadsheetId);
   }
   return SpreadsheetApp.getActiveSpreadsheet();
-}
-
-function constantTimeEqual_(a, b) {
-  const strA = String(a);
-  const strB = String(b);
-  const len = Math.max(strA.length, strB.length);
-  let diff = strA.length ^ strB.length;
-  for (let i = 0; i < len; i++) {
-    const codeA = i < strA.length ? strA.charCodeAt(i) : 0;
-    const codeB = i < strB.length ? strB.charCodeAt(i) : 0;
-    diff |= codeA ^ codeB;
-  }
-  return diff === 0;
 }
 
 function jsonResponse_(obj) {

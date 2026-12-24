@@ -132,7 +132,6 @@ class GoogleSheetsBlocks {
   constructor(runtime) {
     this.runtime = runtime;
     this.gasUrl = '';
-    this.apiToken = '';
     this.lastStatus = '未実行';
     this.lastSucceeded = false;
   }
@@ -155,17 +154,6 @@ class GoogleSheetsBlocks {
             URL: {
               type: 'string',
               defaultValue: 'ここにGASの /exec URLを貼り付け'
-            }
-          }
-        },
-        {
-          opcode: 'setToken',
-          blockType: 'command',
-          text: 'トークンを [TOKEN] に設定する',
-          arguments: {
-            TOKEN: {
-              type: 'string',
-              defaultValue: ''
             }
           }
         },
@@ -260,15 +248,6 @@ class GoogleSheetsBlocks {
     this._setResult(true, 'URLを設定しました');
   }
 
-  setToken(args) {
-    this.apiToken = String(args.TOKEN ?? '').trim();
-    if (this.apiToken) {
-      this._setResult(true, 'トークンを設定しました');
-    } else {
-      this._setResult(true, 'トークンをクリアしました');
-    }
-  }
-
   async setCell(args) {
     const sheet = String(args.SHEET ?? '').trim();
     if (!sheet) {
@@ -347,7 +326,6 @@ class GoogleSheetsBlocks {
       return { ok: false };
     }
 
-    const body = this.apiToken ? { ...payload, token: this.apiToken } : payload;
     const hasAbortController = typeof AbortController === 'function';
     const controller = hasAbortController ? new AbortController() : null;
     const timer = controller
@@ -361,7 +339,7 @@ class GoogleSheetsBlocks {
         headers: {
           'Content-Type': 'text/plain;charset=utf-8'
         },
-        body: JSON.stringify(body)
+        body: JSON.stringify(payload)
       };
       if (controller) {
         fetchOptions.signal = controller.signal;
