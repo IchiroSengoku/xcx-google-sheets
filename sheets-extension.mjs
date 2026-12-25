@@ -30,6 +30,9 @@ const ICON_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(ICON_SVG
 const INSET_ICON_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(INSET_ICON_SVG)}`;
 
 const CELL_REF_PATTERN = /^[A-Za-z]{1,3}[1-9]\d*$/;
+const CELL_RANGE_PATTERN = /^([A-Za-z]{1,3}[1-9]\d*):([A-Za-z]{1,3}[1-9]\d*)$/;
+const COLUMN_REF_PATTERN = /^([A-Za-z]{1,3})列?$/;
+const ROW_REF_PATTERN = /^([1-9]\d*)行?$/;
 const NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
 const VALUE_TYPE_MAP = {
@@ -128,12 +131,48 @@ function validateGasUrl(rawUrl) {
   return { ok: true, url: parsed.toString(), isDevEndpoint };
 }
 
+function normalizeSearchRange(rawRange) {
+  const str = String(rawRange ?? '').trim();
+  if (!str) {
+    return { ok: false, error: '検索範囲が空です（例: 全体 / A列 / 1行 / A1:C50）' };
+  }
+  const lower = str.toLowerCase();
+  if (lower === 'all' || str === '全体' || str === 'シート全体') {
+    return { ok: true, range: 'all' };
+  }
+  const rangeMatch = CELL_RANGE_PATTERN.exec(str);
+  if (rangeMatch) {
+    return {
+      ok: true,
+      range: `${rangeMatch[1].toUpperCase()}:${rangeMatch[2].toUpperCase()}`
+    };
+  }
+  const colMatch = COLUMN_REF_PATTERN.exec(str);
+  if (colMatch) {
+    return { ok: true, range: colMatch[1].toUpperCase() };
+  }
+  const rowMatch = ROW_REF_PATTERN.exec(str);
+  if (rowMatch) {
+    return { ok: true, range: rowMatch[1] };
+  }
+  return {
+    ok: false,
+    error: `検索範囲が不正です（例: 全体 / A列 / 1行 / A1:C50）: ${str}`
+  };
+}
+
 class GoogleSheetsBlocks {
   constructor(runtime) {
     this.runtime = runtime;
     this.gasUrl = '';
     this.lastStatus = '未実行';
     this.lastSucceeded = false;
+    this.lastValue = '';
+    this.lastFound = 0;
+    this.lastFoundCell = '';
+    this.lastFoundRow = 0;
+    this.lastFoundColumn = '';
+    this.lastFoundCount = 0;
   }
 
   getInfo() {
@@ -203,6 +242,73 @@ class GoogleSheetsBlocks {
         },
         '---',
         {
+          opcode: 'getCell',
+          blockType: 'command',
+          text: 'シート [SHEET] のセル [CELL] を読み込む',
+          arguments: {
+            SHEET: {
+              type: 'string',
+              defaultValue: 'シート1'
+            },
+            CELL: {
+              type: 'string',
+              defaultValue: 'A1'
+            }
+          }
+        },
+        {
+          opcode: 'getLoadedValue',
+          blockType: 'reporter',
+          text: '読み込んだ値'
+        },
+        '---',
+        {
+          opcode: 'findCell',
+          blockType: 'command',
+          text: 'シート [SHEET] の [RANGE] から [QUERY] を探す',
+          arguments: {
+            SHEET: {
+              type: 'string',
+              defaultValue: 'シート1'
+            },
+            RANGE: {
+              type: 'string',
+              menu: 'searchRanges',
+              defaultValue: 'all'
+            },
+            QUERY: {
+              type: 'string',
+              defaultValue: 'U001'
+            }
+          }
+        },
+        {
+          opcode: 'getFoundFlag',
+          blockType: 'reporter',
+          text: '見つかった？（1/0）'
+        },
+        {
+          opcode: 'getFoundCell',
+          blockType: 'reporter',
+          text: '見つかったセル'
+        },
+        {
+          opcode: 'getFoundRow',
+          blockType: 'reporter',
+          text: '見つかった行番号'
+        },
+        {
+          opcode: 'getFoundColumn',
+          blockType: 'reporter',
+          text: '見つかった列'
+        },
+        {
+          opcode: 'getFoundCount',
+          blockType: 'reporter',
+          text: '見つかった件数'
+        },
+        '---',
+        {
           opcode: 'getLastStatus',
           blockType: 'reporter',
           text: '最後の保存結果'
@@ -222,6 +328,15 @@ class GoogleSheetsBlocks {
             { text: '数値', value: 'number' },
             { text: '真偽値', value: 'boolean' }
           ]
+        },
+        searchRanges: {
+          acceptReporters: true,
+          items: [
+            { text: '全体', value: 'all' },
+            { text: 'A列', value: 'A' },
+            { text: 'B列', value: 'B' },
+            { text: '1行', value: '1' }
+          ]
         }
       }
     };
@@ -230,6 +345,14 @@ class GoogleSheetsBlocks {
   _setResult(succeeded, message) {
     this.lastSucceeded = Boolean(succeeded);
     this.lastStatus = message;
+  }
+
+  _resetFindResult() {
+    this.lastFound = 0;
+    this.lastFoundCell = '';
+    this.lastFoundRow = 0;
+    this.lastFoundColumn = '';
+    this.lastFoundCount = 0;
   }
 
   setGasUrl(args) {
@@ -310,6 +433,106 @@ class GoogleSheetsBlocks {
     if (result.ok) {
       this._setResult(true, result.message || `OK: ${sheet} に1行追加しました`);
     }
+  }
+
+  async getCell(args) {
+    const sheet = String(args.SHEET ?? '').trim();
+    if (!sheet) {
+      this.lastValue = '';
+      this._setResult(false, 'エラー: シート名が空です');
+      return;
+    }
+
+    const cell = String(args.CELL ?? '').trim().toUpperCase();
+    if (!CELL_REF_PATTERN.test(cell)) {
+      this.lastValue = '';
+      this._setResult(false, `エラー: セル指定が不正です（例: A1）: ${cell}`);
+      return;
+    }
+
+    const result = await this._postToGas({
+      action: 'getCell',
+      sheet,
+      cell
+    });
+    if (!result.ok) {
+      this.lastValue = '';
+      return;
+    }
+
+    this.lastValue = result.value ?? '';
+    this._setResult(true, result.message || `OK: ${sheet}!${cell} を読み込みました`);
+  }
+
+  getLoadedValue() {
+    return this.lastValue;
+  }
+
+  async findCell(args) {
+    const sheet = String(args.SHEET ?? '').trim();
+    if (!sheet) {
+      this._resetFindResult();
+      this._setResult(false, 'エラー: シート名が空です');
+      return;
+    }
+
+    const rangeCheck = normalizeSearchRange(args.RANGE);
+    if (!rangeCheck.ok) {
+      this._resetFindResult();
+      this._setResult(false, `エラー: ${rangeCheck.error}`);
+      return;
+    }
+
+    const query = String(args.QUERY ?? '').trim();
+    if (!query) {
+      this._resetFindResult();
+      this._setResult(false, 'エラー: 探す値が空です');
+      return;
+    }
+
+    const result = await this._postToGas({
+      action: 'findCell',
+      sheet,
+      range: rangeCheck.range,
+      query
+    });
+    if (!result.ok) {
+      this._resetFindResult();
+      return;
+    }
+
+    this.lastFound = result.found ? 1 : 0;
+    this.lastFoundCell = result.found ? String(result.cell || '') : '';
+    this.lastFoundRow = result.found ? Number(result.row || 0) : 0;
+    this.lastFoundColumn = result.found ? String(result.col || '') : '';
+    this.lastFoundCount = Number(result.count || 0);
+    this._setResult(
+      true,
+      result.message ||
+        (result.found
+          ? `OK: ${sheet}!${this.lastFoundCell} で見つかりました（${this.lastFoundCount}件）`
+          : `OK: ${query} は見つかりませんでした`)
+    );
+  }
+
+  getFoundFlag() {
+    return this.lastFound;
+  }
+
+  getFoundCell() {
+    return this.lastFoundCell;
+  }
+
+  getFoundRow() {
+    return this.lastFoundRow;
+  }
+
+  getFoundColumn() {
+    return this.lastFoundColumn;
+  }
+
+  getFoundCount() {
+    return this.lastFoundCount;
   }
 
   getLastStatus() {
@@ -396,7 +619,7 @@ const entry = {
   collaborator: 'IchiroSengoku',
   iconURL: ICON_URL,
   insetIconURL: INSET_ICON_URL,
-  description: 'Googleスプレッドシートのセルに値を直接保存・追記します',
+  description: 'Googleスプレッドシートのセルに値を保存・読み込み・検索します',
   featured: true,
   disabled: false,
   bluetoothRequired: false,

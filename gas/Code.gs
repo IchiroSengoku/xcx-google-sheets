@@ -2,7 +2,7 @@
  * xcx-google-sheets 用 Google Apps Script (Web アプリ)
  *
  * スクリプトプロパティ（任意・プロジェクトの設定 > スクリプト プロパティ）:
- * - ALLOWED_SHEETS: 書き込みを許可するシート名をカンマ区切りで指定（例: シート1,ログ）
+ * - ALLOWED_SHEETS: アクセスを許可するシート名をカンマ区切りで指定（例: シート1,ログ）
  * - SPREADSHEET_ID: 対象スプレッドシートID（未指定時はこのスクリプトが紐付いたスプレッドシート）
  */
 
@@ -13,6 +13,9 @@ const MAX_TEXT_LENGTH = 50000;
 const LOCK_TIMEOUT_MS = 10000;
 
 const CELL_REF_PATTERN = /^([A-Z]{1,3})([1-9]\d*)$/;
+const CELL_RANGE_PATTERN = /^([A-Z]{1,3}[1-9]\d*):([A-Z]{1,3}[1-9]\d*)$/;
+const COLUMN_REF_PATTERN = /^([A-Z]{1,3})列?$/;
+const ROW_REF_PATTERN = /^([1-9]\d*)行?$/;
 const PLAIN_TEXT_GUARD_PATTERN = /^(?:[=+\-@\t\r]|0\d+)/;
 
 function doGet() {
@@ -58,7 +61,47 @@ function doPost(e) {
     if (allowedSheets.indexOf(sheetName) === -1) {
       return jsonResponse_({
         ok: false,
-        error: 'このシートへの書き込みは許可されていません: ' + sheetName
+        error: 'このシートへのアクセスは許可されていません: ' + sheetName
+      });
+    }
+  }
+
+  const action = String(payload.action || '');
+  const isReadAction = action === 'getCell' || action === 'findCell';
+  if (!isReadAction && action !== 'setCell' && action !== 'appendRow') {
+    return jsonResponse_({
+      ok: false,
+      error: '未対応の action です: ' + action
+    });
+  }
+
+  // 読み取り系（getCell / findCell）はロック不要にして40人同時の待ち行列を防ぐ
+  if (isReadAction) {
+    try {
+      const spreadsheet = getTargetSpreadsheet_(props);
+      if (!spreadsheet) {
+        return jsonResponse_({
+          ok: false,
+          error: 'スプレッドシートを取得できません。SPREADSHEET_ID を確認してください'
+        });
+      }
+
+      const sheet = spreadsheet.getSheetByName(sheetName);
+      if (!sheet) {
+        return jsonResponse_({
+          ok: false,
+          error: 'シートが見つかりません: ' + sheetName
+        });
+      }
+
+      if (action === 'getCell') {
+        return handleGetCell_(sheet, sheetName, payload);
+      }
+      return handleFindCell_(sheet, sheetName, payload);
+    } catch (err) {
+      return jsonResponse_({
+        ok: false,
+        error: err && err.message ? err.message : String(err)
       });
     }
   }
@@ -83,18 +126,11 @@ function doPost(e) {
       });
     }
 
-    if (payload.action === 'setCell') {
+    if (action === 'setCell') {
       return handleSetCell_(sheet, sheetName, payload);
     }
 
-    if (payload.action === 'appendRow') {
-      return handleAppendRow_(sheet, sheetName, payload);
-    }
-
-    return jsonResponse_({
-      ok: false,
-      error: '未対応の action です: ' + String(payload.action || '')
-    });
+    return handleAppendRow_(sheet, sheetName, payload);
   } catch (err) {
     return jsonResponse_({
       ok: false,
@@ -107,6 +143,133 @@ function doPost(e) {
       // ロック未取得時の解放エラーを無視
     }
   }
+}
+
+function handleGetCell_(sheet, sheetName, payload) {
+  const cellRef = String(payload.cell || '').trim().toUpperCase();
+  const parsedCell = parseCellRef_(cellRef);
+  if (!parsedCell) {
+    return jsonResponse_({ ok: false, error: 'セル指定が不正です（例: A1）: ' + cellRef });
+  }
+  if (parsedCell.row > MAX_ROW || parsedCell.col > MAX_COL) {
+    return jsonResponse_({
+      ok: false,
+      error: 'セル範囲が上限を超えています（最大 ' + MAX_ROW + '行 x ' + MAX_COL + '列）'
+    });
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (parsedCell.row > lastRow || parsedCell.col > lastCol) {
+    return jsonResponse_({
+      ok: true,
+      action: 'getCell',
+      sheet: sheetName,
+      cell: cellRef,
+      value: '',
+      message: 'OK: ' + sheetName + '!' + cellRef + ' は空です'
+    });
+  }
+
+  const range = sheet.getRange(parsedCell.row, parsedCell.col);
+  const rawValue = range.getValue();
+  const value =
+    Object.prototype.toString.call(rawValue) === '[object Date]'
+      ? range.getDisplayValue()
+      : rawValue;
+
+  return jsonResponse_({
+    ok: true,
+    action: 'getCell',
+    sheet: sheetName,
+    cell: cellRef,
+    value: value,
+    message: 'OK: ' + sheetName + '!' + cellRef + ' を読み込みました'
+  });
+}
+
+function handleFindCell_(sheet, sheetName, payload) {
+  const query = payload.query === null || payload.query === undefined ? '' : String(payload.query).trim();
+  if (!query) {
+    return jsonResponse_({ ok: false, error: '探す値が空です' });
+  }
+  if (query.length > MAX_TEXT_LENGTH) {
+    return jsonResponse_({
+      ok: false,
+      error: '探す値が長すぎます（最大 ' + MAX_TEXT_LENGTH + '文字）'
+    });
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  const parsedRange = parseSearchRange_(payload.range, lastRow, lastCol);
+  if (!parsedRange.ok) {
+    return jsonResponse_({ ok: false, error: parsedRange.error });
+  }
+
+  if (parsedRange.empty) {
+    return jsonResponse_({
+      ok: true,
+      action: 'findCell',
+      sheet: sheetName,
+      found: false,
+      cell: '',
+      row: 0,
+      col: '',
+      count: 0,
+      message: 'OK: ' + query + ' は見つかりませんでした'
+    });
+  }
+
+  const numRows = parsedRange.endRow - parsedRange.startRow + 1;
+  const numCols = parsedRange.endCol - parsedRange.startCol + 1;
+  const values = sheet.getRange(parsedRange.startRow, parsedRange.startCol, numRows, numCols).getDisplayValues();
+
+  let firstRow = 0;
+  let firstCol = 0;
+  let count = 0;
+
+  for (let r = 0; r < values.length; r++) {
+    const rowArr = values[r];
+    for (let c = 0; c < rowArr.length; c++) {
+      if (String(rowArr[c]).trim() === query) {
+        if (count === 0) {
+          firstRow = parsedRange.startRow + r;
+          firstCol = parsedRange.startCol + c;
+        }
+        count++;
+      }
+    }
+  }
+
+  if (count === 0) {
+    return jsonResponse_({
+      ok: true,
+      action: 'findCell',
+      sheet: sheetName,
+      found: false,
+      cell: '',
+      row: 0,
+      col: '',
+      count: 0,
+      message: 'OK: ' + query + ' は見つかりませんでした'
+    });
+  }
+
+  const colLetter = colToLetter_(firstCol);
+  const cellRef = colLetter + firstRow;
+
+  return jsonResponse_({
+    ok: true,
+    action: 'findCell',
+    sheet: sheetName,
+    found: true,
+    cell: cellRef,
+    row: firstRow,
+    col: colLetter,
+    count: count,
+    message: 'OK: ' + sheetName + '!' + cellRef + ' で見つかりました（' + count + '件）'
+  });
 }
 
 function handleSetCell_(sheet, sheetName, payload) {
@@ -257,21 +420,129 @@ function prepareCellValue_(rawValue, rawType) {
   return { ok: true, value: str, forcePlainText: forcePlainText };
 }
 
+function parseSearchRange_(rawRange, lastRow, lastCol) {
+  const str = String(rawRange || '').trim();
+  if (!str) {
+    return { ok: false, error: '検索範囲が指定されていません' };
+  }
+
+  const lower = str.toLowerCase();
+  if (lower === 'all' || str === '全体' || str === 'シート全体') {
+    if (lastRow === 0 || lastCol === 0) {
+      return { ok: true, empty: true };
+    }
+    return {
+      ok: true,
+      empty: false,
+      startRow: 1,
+      startCol: 1,
+      endRow: Math.min(lastRow, MAX_ROW),
+      endCol: Math.min(lastCol, MAX_COL)
+    };
+  }
+
+  const upper = str.toUpperCase();
+  const rangeMatch = CELL_RANGE_PATTERN.exec(upper);
+  if (rangeMatch) {
+    const start = parseCellRef_(rangeMatch[1]);
+    const end = parseCellRef_(rangeMatch[2]);
+    if (!start || !end) {
+      return { ok: false, error: '検索範囲が不正です: ' + str };
+    }
+    if (start.row > end.row || start.col > end.col) {
+      return { ok: false, error: '検索範囲の開始と終了が逆です: ' + str };
+    }
+    if (end.row > MAX_ROW || end.col > MAX_COL) {
+      return {
+        ok: false,
+        error: '検索範囲が上限を超えています（最大 ' + MAX_ROW + '行 x ' + MAX_COL + '列）'
+      };
+    }
+    const clampedEndRow = Math.min(end.row, lastRow);
+    const clampedEndCol = Math.min(end.col, lastCol);
+    if (lastRow === 0 || lastCol === 0 || clampedEndRow < start.row || clampedEndCol < start.col) {
+      return { ok: true, empty: true };
+    }
+    return {
+      ok: true,
+      empty: false,
+      startRow: start.row,
+      startCol: start.col,
+      endRow: clampedEndRow,
+      endCol: clampedEndCol
+    };
+  }
+
+  const colMatch = COLUMN_REF_PATTERN.exec(upper);
+  if (colMatch) {
+    const col = colLettersToNumber_(colMatch[1]);
+    if (col < 1 || col > MAX_COL) {
+      return { ok: false, error: '列指定が上限を超えています（最大 ' + MAX_COL + '列）: ' + str };
+    }
+    if (lastRow === 0 || col > lastCol) {
+      return { ok: true, empty: true };
+    }
+    return {
+      ok: true,
+      empty: false,
+      startRow: 1,
+      startCol: col,
+      endRow: Math.min(lastRow, MAX_ROW),
+      endCol: col
+    };
+  }
+
+  const rowMatch = ROW_REF_PATTERN.exec(str);
+  if (rowMatch) {
+    const row = Number(rowMatch[1]);
+    if (!isFinite(row) || row < 1 || row > MAX_ROW) {
+      return { ok: false, error: '行指定が上限を超えています（最大 ' + MAX_ROW + '行）: ' + str };
+    }
+    if (lastCol === 0 || row > lastRow) {
+      return { ok: true, empty: true };
+    }
+    return {
+      ok: true,
+      empty: false,
+      startRow: row,
+      startCol: 1,
+      endRow: row,
+      endCol: Math.min(lastCol, MAX_COL)
+    };
+  }
+
+  return { ok: false, error: '検索範囲が不正です（例: 全体 / A列 / 1行 / A1:C50）: ' + str };
+}
+
 function parseCellRef_(cellRef) {
   const match = CELL_REF_PATTERN.exec(cellRef);
   if (!match) {
     return null;
   }
-  const letters = match[1];
   const row = Number(match[2]);
   if (!isFinite(row) || row < 1) {
     return null;
   }
+  return { row: row, col: colLettersToNumber_(match[1]) };
+}
+
+function colLettersToNumber_(letters) {
   let col = 0;
   for (let i = 0; i < letters.length; i++) {
     col = col * 26 + (letters.charCodeAt(i) - 64);
   }
-  return { row: row, col: col };
+  return col;
+}
+
+function colToLetter_(col) {
+  let n = col;
+  let result = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result;
 }
 
 function getTargetSpreadsheet_(props) {
