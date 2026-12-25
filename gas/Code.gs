@@ -68,7 +68,12 @@ function doPost(e) {
 
   const action = String(payload.action || '');
   const isReadAction = action === 'getCell' || action === 'findCell';
-  if (!isReadAction && action !== 'setCell' && action !== 'appendRow') {
+  const isWriteAction =
+    action === 'setCell' ||
+    action === 'appendRow' ||
+    action === 'deleteCellShiftLeft' ||
+    action === 'insertCellShiftRight';
+  if (!isReadAction && !isWriteAction) {
     return jsonResponse_({
       ok: false,
       error: '未対応の action です: ' + action
@@ -128,6 +133,14 @@ function doPost(e) {
 
     if (action === 'setCell') {
       return handleSetCell_(sheet, sheetName, payload);
+    }
+
+    if (action === 'deleteCellShiftLeft') {
+      return handleDeleteCellShiftLeft_(sheet, sheetName, payload);
+    }
+
+    if (action === 'insertCellShiftRight') {
+      return handleInsertCellShiftRight_(sheet, sheetName, payload);
     }
 
     return handleAppendRow_(sheet, sheetName, payload);
@@ -373,6 +386,191 @@ function handleAppendRow_(sheet, sheetName, payload) {
     row: targetRow,
     message: 'OK: ' + sheetName + ' の ' + targetRow + ' 行目に追加しました'
   });
+}
+
+function handleDeleteCellShiftLeft_(sheet, sheetName, payload) {
+  const cellRef = String(payload.cell || '').trim().toUpperCase();
+  const parsedCell = parseCellRef_(cellRef);
+  if (!parsedCell) {
+    return jsonResponse_({ ok: false, error: 'セル指定が不正です（例: A1）: ' + cellRef });
+  }
+  if (parsedCell.row > MAX_ROW || parsedCell.col > MAX_COL) {
+    return jsonResponse_({
+      ok: false,
+      error: 'セル範囲が上限を超えています（最大 ' + MAX_ROW + '行 x ' + MAX_COL + '列）'
+    });
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (parsedCell.row > lastRow || parsedCell.col > lastCol) {
+    return jsonResponse_({
+      ok: true,
+      action: 'deleteCellShiftLeft',
+      sheet: sheetName,
+      cell: cellRef,
+      shiftedCount: 0,
+      message: 'OK: ' + sheetName + '!' + cellRef + ' は空でした'
+    });
+  }
+
+  const readEndCol = Math.min(lastCol, MAX_COL);
+  const readCount = readEndCol - parsedCell.col + 1;
+  const rowRange = sheet.getRange(parsedCell.row, parsedCell.col, 1, readCount);
+  const values = rowRange.getValues()[0];
+  const formulas = rowRange.getFormulas()[0];
+  const formats = rowRange.getNumberFormats()[0];
+  const lastNonEmptyIdx = findLastNonEmptyIndex_(values, formulas);
+
+  if (lastNonEmptyIdx === -1) {
+    return jsonResponse_({
+      ok: true,
+      action: 'deleteCellShiftLeft',
+      sheet: sheetName,
+      cell: cellRef,
+      shiftedCount: 0,
+      message: 'OK: ' + sheetName + '!' + cellRef + ' は空でした'
+    });
+  }
+
+  const nextValues = [];
+  const nextFormats = [];
+  for (let i = 0; i < lastNonEmptyIdx; i++) {
+    nextValues.push(formulas[i + 1] ? formulas[i + 1] : values[i + 1]);
+    nextFormats.push(formats[i + 1]);
+  }
+  nextValues.push('');
+  nextFormats.push(formats[lastNonEmptyIdx] === '@' ? 'General' : formats[lastNonEmptyIdx]);
+
+  const writeRange = sheet.getRange(parsedCell.row, parsedCell.col, 1, lastNonEmptyIdx + 1);
+  writeRange.setNumberFormats([nextFormats]);
+  writeRange.setValues([nextValues]);
+
+  return jsonResponse_({
+    ok: true,
+    action: 'deleteCellShiftLeft',
+    sheet: sheetName,
+    cell: cellRef,
+    shiftedCount: lastNonEmptyIdx,
+    message:
+      lastNonEmptyIdx > 0
+        ? 'OK: ' + sheetName + '!' + cellRef + ' を削除して ' + lastNonEmptyIdx + ' セル左に詰めました'
+        : 'OK: ' + sheetName + '!' + cellRef + ' を削除しました'
+  });
+}
+
+function handleInsertCellShiftRight_(sheet, sheetName, payload) {
+  const cellRef = String(payload.cell || '').trim().toUpperCase();
+  const parsedCell = parseCellRef_(cellRef);
+  if (!parsedCell) {
+    return jsonResponse_({ ok: false, error: 'セル指定が不正です（例: A1）: ' + cellRef });
+  }
+  if (parsedCell.row > MAX_ROW || parsedCell.col > MAX_COL) {
+    return jsonResponse_({
+      ok: false,
+      error: 'セル範囲が上限を超えています（最大 ' + MAX_ROW + '行 x ' + MAX_COL + '列）'
+    });
+  }
+
+  const prepared = prepareCellValue_(payload.value, payload.valueType || 'auto');
+  if (!prepared.ok) {
+    return jsonResponse_({ ok: false, error: prepared.error });
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (parsedCell.row > lastRow || parsedCell.col > lastCol) {
+    const emptyRange = sheet.getRange(parsedCell.row, parsedCell.col);
+    const currentFormat = emptyRange.getNumberFormat();
+    if (prepared.forcePlainText) {
+      if (currentFormat !== '@') {
+        emptyRange.setNumberFormat('@');
+      }
+    } else if (currentFormat === '@') {
+      emptyRange.setNumberFormat('General');
+    }
+    emptyRange.setValue(prepared.value);
+
+    return jsonResponse_({
+      ok: true,
+      action: 'insertCellShiftRight',
+      sheet: sheetName,
+      cell: cellRef,
+      shiftedCount: 0,
+      message: 'OK: ' + sheetName + '!' + cellRef + ' に保存しました（右への移動なし）'
+    });
+  }
+
+  const readEndCol = Math.min(lastCol, MAX_COL);
+  const readCount = readEndCol - parsedCell.col + 1;
+  const rowRange = sheet.getRange(parsedCell.row, parsedCell.col, 1, readCount);
+  const values = rowRange.getValues()[0];
+  const formulas = rowRange.getFormulas()[0];
+  const formats = rowRange.getNumberFormats()[0];
+  const lastNonEmptyIdx = findLastNonEmptyIndex_(values, formulas);
+
+  const insertedFormat = prepared.forcePlainText
+    ? '@'
+    : formats[0] === '@'
+      ? 'General'
+      : formats[0];
+
+  if (lastNonEmptyIdx === -1) {
+    const singleRange = sheet.getRange(parsedCell.row, parsedCell.col);
+    if (insertedFormat !== formats[0]) {
+      singleRange.setNumberFormat(insertedFormat);
+    }
+    singleRange.setValue(prepared.value);
+
+    return jsonResponse_({
+      ok: true,
+      action: 'insertCellShiftRight',
+      sheet: sheetName,
+      cell: cellRef,
+      shiftedCount: 0,
+      message: 'OK: ' + sheetName + '!' + cellRef + ' に保存しました（右への移動なし）'
+    });
+  }
+
+  const rightmostCol = parsedCell.col + lastNonEmptyIdx;
+  if (rightmostCol + 1 > MAX_COL) {
+    return jsonResponse_({
+      ok: false,
+      error: '右にずらすと列数の上限（最大 ' + MAX_COL + '列）を超えます'
+    });
+  }
+
+  const nextValues = [prepared.value];
+  const nextFormats = [insertedFormat];
+  for (let i = 0; i <= lastNonEmptyIdx; i++) {
+    nextValues.push(formulas[i] ? formulas[i] : values[i]);
+    nextFormats.push(formats[i]);
+  }
+
+  const writeRange = sheet.getRange(parsedCell.row, parsedCell.col, 1, lastNonEmptyIdx + 2);
+  writeRange.setNumberFormats([nextFormats]);
+  writeRange.setValues([nextValues]);
+
+  return jsonResponse_({
+    ok: true,
+    action: 'insertCellShiftRight',
+    sheet: sheetName,
+    cell: cellRef,
+    shiftedCount: lastNonEmptyIdx + 1,
+    message:
+      'OK: ' + sheetName + '!' + cellRef + ' の右 ' + (lastNonEmptyIdx + 1) + ' セルをずらして挿入しました'
+  });
+}
+
+function findLastNonEmptyIndex_(values, formulas) {
+  for (let i = values.length - 1; i >= 0; i--) {
+    const hasFormula = formulas[i] !== '' && formulas[i] !== null && formulas[i] !== undefined;
+    const hasValue = values[i] !== '' && values[i] !== null && values[i] !== undefined;
+    if (hasFormula || hasValue) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function prepareCellValue_(rawValue, rawType) {

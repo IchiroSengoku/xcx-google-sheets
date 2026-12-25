@@ -240,6 +240,45 @@ class GoogleSheetsBlocks {
             }
           }
         },
+        {
+          opcode: 'deleteCellShiftLeft',
+          blockType: 'command',
+          text: 'シート [SHEET] のセル [CELL] を削除して左に詰める',
+          arguments: {
+            SHEET: {
+              type: 'string',
+              defaultValue: 'シート1'
+            },
+            CELL: {
+              type: 'string',
+              defaultValue: 'A1'
+            }
+          }
+        },
+        {
+          opcode: 'insertCellShiftRight',
+          blockType: 'command',
+          text: 'シート [SHEET] のセル [CELL] を右にずらして [VALUE] を [TYPE] として入れる',
+          arguments: {
+            SHEET: {
+              type: 'string',
+              defaultValue: 'シート1'
+            },
+            CELL: {
+              type: 'string',
+              defaultValue: 'A1'
+            },
+            VALUE: {
+              type: 'string',
+              defaultValue: 'こんにちは'
+            },
+            TYPE: {
+              type: 'string',
+              menu: 'valueTypes',
+              defaultValue: 'auto'
+            }
+          }
+        },
         '---',
         {
           opcode: 'getCell',
@@ -432,6 +471,66 @@ class GoogleSheetsBlocks {
     const result = await this._postToGas(payload);
     if (result.ok) {
       this._setResult(true, result.message || `OK: ${sheet} に1行追加しました`);
+    }
+  }
+
+  async deleteCellShiftLeft(args) {
+    const sheet = String(args.SHEET ?? '').trim();
+    if (!sheet) {
+      this._setResult(false, 'エラー: シート名が空です');
+      return;
+    }
+
+    const cell = String(args.CELL ?? '').trim().toUpperCase();
+    if (!CELL_REF_PATTERN.test(cell)) {
+      this._setResult(false, `エラー: セル指定が不正です（例: A1）: ${cell}`);
+      return;
+    }
+
+    const result = await this._postToGas({
+      action: 'deleteCellShiftLeft',
+      sheet,
+      cell
+    });
+    if (result.ok) {
+      this._setResult(true, result.message || `OK: ${sheet}!${cell} を削除して左に詰めました`);
+    }
+  }
+
+  async insertCellShiftRight(args) {
+    const sheet = String(args.SHEET ?? '').trim();
+    if (!sheet) {
+      this._setResult(false, 'エラー: シート名が空です');
+      return;
+    }
+
+    const cell = String(args.CELL ?? '').trim().toUpperCase();
+    if (!CELL_REF_PATTERN.test(cell)) {
+      this._setResult(false, `エラー: セル指定が不正です（例: A1）: ${cell}`);
+      return;
+    }
+
+    const valueType = normalizeValueType(args.TYPE);
+    if (!valueType) {
+      this._setResult(false, `エラー: 値の型が不正です: ${args.TYPE}`);
+      return;
+    }
+
+    const converted = convertValue(args.VALUE, valueType);
+    if (!converted.ok) {
+      this._setResult(false, `エラー: ${converted.error}`);
+      return;
+    }
+
+    const result = await this._postToGas({
+      action: 'insertCellShiftRight',
+      sheet,
+      cell,
+      value: converted.value,
+      valueType: converted.type
+    });
+    if (result.ok) {
+      this._setResult(true, result.message || `OK: ${sheet}!${cell} を右にずらして挿入しました`);
     }
   }
 
